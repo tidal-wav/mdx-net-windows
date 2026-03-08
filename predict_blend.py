@@ -1,85 +1,90 @@
-import soundfile as sf
+import os
 import torch
+import librosa
+import argparse
 import numpy as np
-from evaluator.music_demixing import MusicDemixingPredictor
-from demucs.model import Demucs
-from demucs.utils import apply_model
-from models import get_models
+import soundfile as sf
+from time import time
+from tqdm import tqdm
 import onnxruntime as ort
-from time import time, sleep
+from models import Conv_TDF_net_trim
 
-device = torch.device('cpu')
+parser = argparse.ArgumentParser()
+parser.add_argument('--mode', type=str, default='Vocals + Instrumental')
+parser.add_argument('--device', type=str, default='cpu')
+args, unknown = parser.parse_known_args()
 
-class Predictor(MusicDemixingPredictor):
-        
+device = torch.device(args.device)
+
+class Predictor:
     def prediction_setup(self):
-        self.models = get_models(model_name, load=False, device=device)
-        self.demucs = Demucs(sources=["drums", "bass", "other", "vocals"], channels=48 if '48' in demucs_name else 64)
-        self.demucs.load_state_dict(torch.load(f'model/{demucs_name}.ckpt'))
-        self.demucs.eval()
-        
+        providers = ['CUDAExecutionProvider', 'CPUExecutionProvider'] if args.device == 'cuda' else ['CPUExecutionProvider']
+        self.model = Conv_TDF_net_trim(device, False, 'Conv-TDF', 'vocals', 0.0001, 0, 11, 3, 32, 3072, 8, bn=8, bias=False)
+        cwd = os.getcwd()
+        voc_ft_path = os.path.join(cwd, 'model', 'UVR-MDX-NET-Voc_FT.onnx')
+        if os.path.exists(voc_ft_path):
+            print(f"LOADED: {voc_ft_path}")
+            self.voc_ft_session = ort.InferenceSession(voc_ft_path, providers=providers)
+        else:
+            print(f"ERROR: Model not found at {voc_ft_path}")
+            raise FileNotFoundError(f"Model not found: {voc_ft_path}")
+
     def prediction(self, mixture_file_path, bass_file_path, drums_file_path, other_file_path, vocals_file_path):
-        file_paths = [bass_file_path, drums_file_path, other_file_path, vocals_file_path]      
-        mix, rate = sf.read(mixture_file_path)
-        sources = self.demix(mix.T)
-        for i in range(len(sources)):
-            sf.write(file_paths[i], sources[i].T, rate)
-    
+        mix, rate = librosa.load(mixture_file_path, sr=44100, mono=False)
+        if mix.ndim == 1:
+            mix = np.ascontiguousarray(np.stack([mix, mix], 0))
+        sources = self.demix(mix) 
+        file_paths = [bass_file_path, drums_file_path, other_file_path, vocals_file_path]
+        for i in range(len(file_paths)):
+            if file_paths[i] is not None:
+                sf.write(file_paths[i], sources[i].T, 44100)
+
     def demix(self, mix):
-        demucs_out = self.demix_demucs(mix)
-        base_out = self.demix_base(mix)        
-        sources = base_out * b + demucs_out * (1-b)     
-        return sources
-    
+        print("MODE: MDX-V2 VOC-FT (2-STEM)")
+        vocals = self.demix_base(mix) 
+        if vocals.shape[1] > mix.shape[1]:
+            vocals = vocals[:, :mix.shape[1]]
+        elif vocals.shape[1] < mix.shape[1]:
+            vocals = np.pad(vocals, ((0,0), (0, mix.shape[1]-vocals.shape[1])))
+        instrumental = mix - vocals
+        silence = np.zeros_like(vocals)
+        return [silence, silence, instrumental, vocals]
+
     def demix_base(self, mix):
-        start_time = time()
-        sources = []
         n_sample = mix.shape[1]
-        for model in self.models:
-            trim = model.n_fft//2
-            gen_size = model.chunk_size-2*trim
-            pad = gen_size - n_sample%gen_size
-            mix_p = np.concatenate((np.zeros((2,trim)), mix, np.zeros((2,pad)), np.zeros((2,trim))), 1)
-
-            mix_waves = []
-            i = 0
-            while i < n_sample + pad:
-                waves = np.array(mix_p[:, i:i+model.chunk_size])
-                mix_waves.append(waves)
-                i += gen_size            
-            mix_waves = torch.tensor(mix_waves, dtype=torch.float32)    
-
+        model = self.model
+        trim = model.n_fft // 2
+        gen_size = model.chunk_size - 2 * trim
+        pad = gen_size - (n_sample % gen_size)
+        mix_p = np.concatenate((np.zeros((2, trim)), mix, np.zeros((2, pad)), np.zeros((2, trim))), 1)
+        mix_waves = []
+        for i in range(0, n_sample + pad, gen_size):
+            chunk = mix_p[:, i:i + model.chunk_size]
+            mix_waves.append(chunk)
+        tar_waves_list = []
+        input_name = self.voc_ft_session.get_inputs()[0].name
+        print(f"Processing {len(mix_waves)} audio chunks...")
+        for chunk in tqdm(mix_waves, desc="Demixing", unit="chunk"):
+            chunk_tensor = torch.tensor(np.array([chunk]), dtype=torch.float32).to(device)
             with torch.no_grad():
-                _ort = ort.InferenceSession(f'onnx/{model.target_name}.onnx')
-                tar_waves = model.istft(torch.tensor(
-                    _ort.run(None, {'input': model.stft(mix_waves).numpy()})[0]
-                ))
-                tar_signal = tar_waves[:,:,trim:-trim].transpose(0,1).reshape(2, -1).numpy()[:, :-pad]
-        
-            sources.append(tar_signal)
-        print(time()-start_time)
-        return np.array(sources)
-    
-    def demix_demucs(self, mix):
-        start_time = time()
-        mix = torch.tensor(mix, dtype=torch.float32)
-        ref = mix.mean(0)        
-        mix = (mix - ref.mean()) / ref.std()
-        
-        with torch.no_grad():
-            sources = apply_model(self.demucs, mix, split=True, overlap=0.5)
-            
-        sources = (sources * ref.std() + ref.mean()).cpu().numpy()
-        sources[[0,1]] = sources[[1,0]]
-        print(time() - start_time)
-        return sources
-        
+                spec = model.stft(chunk_tensor).cpu().numpy()
+                tar_onnx = self.voc_ft_session.run(None, {input_name: spec})[0]
+                tar_chunk = model.istft(torch.tensor(tar_onnx).to(device))
+                tar_waves_list.append(tar_chunk[:, :, trim:-trim])
+        tar_waves = torch.cat(tar_waves_list, dim=2)
+        tar_signal = tar_waves.permute(1, 0, 2).reshape(2, -1).cpu().numpy()
+        return tar_signal[:, :n_sample]
 
-model_name = 'tdf_extra'
-demucs_name = 'demucs_extra'
-
-b = np.array([[[0.5]], [[0.5]], [[0.7]], [[0.9]]])
-
-submission = Predictor()
-submission.run()
-print("Successfully completed music demixing...")
+if __name__ == "__main__":
+    submission = Predictor()
+    submission.prediction_setup()
+    input_wav = os.path.join("data", "test", "job", "mixture.wav")
+    output_dir = os.path.join("results", "job")
+    os.makedirs(output_dir, exist_ok=True)
+    submission.prediction(
+        input_wav, 
+        None, None,
+        os.path.join(output_dir, "other.wav"), 
+        os.path.join(output_dir, "vocals.wav")
+    )
+    print("Successfully completed music demixing...")

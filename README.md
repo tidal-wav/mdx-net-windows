@@ -5,7 +5,7 @@ This branch contains the source code and the pretrained model that is submitted 
 ## Precautions
 
 <div style="size: 2em; font-weight: bold;">
-The repository supports Linux and MacOS (Intel and M1), and <a href="https://github.com/kuielab/mdx-net-submission/issues/1">does not support Windows</a> . <br />
+The repository supports Windows</a> . <br />
 The separated stems each have a different <a href="https://ws-choi.github.io/personal/presentations/slide/2021-08-21-aicrowd#/2/1">frequency cutoff</a> applied. This is inherent to the approach of the MDX-Net code, which means that you would not obtain lossless stem tracks as compared to the original.
 </div>
 
@@ -20,24 +20,16 @@ After all those are installed, clone this branch:
 git clone -b leaderboard_B https://github.com/kuielab/mdx-net-submission.git
 ```
 
-### Linux
+### Windows
 
 In the cloned repository directory, do
 
-```bash
+```anaconda-terminal
 conda env create -f environment.yml -n mdx-submit
 conda activate mdx-submit
 pip install -r requirements.txt
 python download_demucs.py
 ```
-
-### MacOS
-
-For Intel macs, the procedure is the same as [that on Linux](#linux).
-
-For M1 macs, use `environment-m1.yml` in the first command instead of `environment.yml`.
-
-If it errors out with not finding `libsndfile`, install it using your preferred package manager and put `libsndfile.dylib` into the directory it tells you.
 
 ## Custom models
 
@@ -47,7 +39,7 @@ For custom models (such as the [higher quality vocal model trained by UVR team](
 
 After successful installation, you can put the songs you wish to separate as `./data/test/SONGNAME/mixture.wav`, and run either `run.sh` or
 
-```bash
+```anaconda-terminal
 python predict_blend.py
 ```
 
